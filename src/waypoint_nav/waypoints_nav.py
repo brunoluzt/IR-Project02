@@ -1,20 +1,15 @@
 #!/usr/bin/env python3
-"""Tarefa 2a - visita 4 waypoints com Nav2 (NavigateToPose) no TurtleBot."""
 import math
 import time
-
 import rclpy
 from geometry_msgs.msg import PoseStamped
 from nav2_simple_commander.robot_navigator import BasicNavigator, TaskResult
 
-# (x, y, yaw em graus) no frame "map" -> substituir pelos valores lidos no RViz
 WAYPOINTS = [
     (0.0, 0.0, 0.0),    # 1
     (0.0, 0.0, 0.0),    # 2
     (0.0, 0.0, 0.0),    # 3
     (0.0, 0.0, 0.0),    # 4
-]
-
 
 def make_pose(nav, x, y, yaw_deg):
     yaw = math.radians(yaw_deg)
@@ -26,7 +21,6 @@ def make_pose(nav, x, y, yaw_deg):
     p.pose.orientation.z = math.sin(yaw / 2.0)
     p.pose.orientation.w = math.cos(yaw / 2.0)
     return p
-
 
 def main():
     rclpy.init()
@@ -62,7 +56,6 @@ def main():
             nav.get_logger().error(f'Waypoint {i} falhou ({dt:.1f} s), a passar ao seguinte')
 
     nav.get_logger().info('Percurso terminado')
-    nav.lifecycleShutdown()   # remover se quiseres manter o Nav2 ativo
     rclpy.shutdown()
 
 
