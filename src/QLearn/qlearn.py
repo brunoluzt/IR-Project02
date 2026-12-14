@@ -115,9 +115,9 @@ class RobotEnv:
     """a ROS2 environment for training a robot to navigate to a goal using Q-learning"""
     def __init__(self, gm, goal, max_steps=40, v=0.15, manual_reset=False):
         import rclpy
-        from geometry_msgs.msg import PoseWithCovarianceStamped, PoseStamped, Twist
+        from geometry_msgs.msg import PoseWithCovarianceStamped, PoseStamped, Twist, TwistStamped
         from nav_msgs.msg import Odometry
-        from rclpy.qos import qos_profile_sensor_data
+        from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
         from sensor_msgs.msg import LaserScan
         self.rclpy, self.Twist, self.PoseStamped = rclpy, Twist, PoseStamped
         self.gm, self.goal, self.max_steps, self.v = gm, goal, max_steps, v
@@ -126,11 +126,14 @@ class RobotEnv:
                        if gm.free[i, j] and (i, j) != goal]
         rclpy.init()
         self.node = rclpy.create_node('q_learning_env')
-        self.cmd = self.node.create_publisher(Twist, '/cmd_vel', 10)   # see: ros2 topic info /cmd_vel
+        # use the type /cmd_vel already has: TwistStamped on TurtleBot 4 / Jazzy, Twist on older robots
+        self.cmd_type = self._topic_type('/cmd_vel', {'geometry_msgs/msg/TwistStamped': TwistStamped}, Twist)
+        self.cmd = self.node.create_publisher(self.cmd_type, '/cmd_vel', 10)
         self.odom = self.amcl = self.scan = None
         self.node.create_subscription(Odometry, '/odom', lambda m: setattr(self, 'odom', m), 10)
-        self.node.create_subscription(PoseWithCovarianceStamped, '/amcl_pose',
-                                      lambda m: setattr(self, 'amcl', m), 10)
+        self.node.create_subscription(PoseWithCovarianceStamped, '/amcl_pose',   # AMCL publishes transient-local:
+                                      lambda m: setattr(self, 'amcl', m),        # also get its last pose at start
+                                      QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.node.create_subscription(LaserScan, '/scan', lambda m: setattr(self, 'scan', m),
                                       qos_profile_sensor_data)
         if not manual_reset:
@@ -139,6 +142,7 @@ class RobotEnv:
             self.nav.waitUntilNav2Active()
         while self.odom is None or self.amcl is None or self.scan is None:
             self._spin()
+        self.scan_yaw = self._scan_yaw()   # TurtleBot 4 lidar is mounted at +90 deg: scan angle 0 = robot's left
 
     # -- utilities
     def _spin(self, t=0.05):
@@ -147,14 +151,45 @@ class RobotEnv:
 
     def _drive(self, lin=0.0, ang=0.0):
         """drive the robot with linear and angular velocities"""
-        m = self.Twist()
-        m.linear.x, m.angular.z = float(lin), float(ang)
+        m = t = self.cmd_type()
+        if hasattr(m, 'twist'):                                  # TwistStamped
+            m.header.stamp = self.node.get_clock().now().to_msg()
+            m.header.frame_id = 'base_link'
+            t = m.twist
+        t.linear.x, t.angular.z = float(lin), float(ang)
         self.cmd.publish(m)
+
+    def _topic_type(self, topic, known, default, wait=5.0):
+        """message class of an existing topic (waits up to `wait` s for discovery), else `default`"""
+        t0 = time.time()
+        while time.time() - t0 < wait:
+            for name, types in self.node.get_topic_names_and_types():
+                if name == topic and types:
+                    return next((known[t] for t in types if t in known), default)
+            self._spin(0.1)
+        return default
 
     @staticmethod
     def _yaw(q):
         """return the yaw angle from a quaternion"""
         return wrap(math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)))
+
+    def _scan_yaw(self, wait=5.0):
+        """yaw of the scan frame in base_link from TF (0 if TF has none)"""
+        from rclpy.time import Time
+        from tf2_ros import Buffer, TransformListener
+        buf = Buffer()
+        self._tf_listener = TransformListener(buf, self.node)
+        t0 = time.time()
+        while time.time() - t0 < wait:
+            self._spin()
+            try:
+                tf = buf.lookup_transform('base_link', self.scan.header.frame_id, Time())
+                return self._yaw(tf.transform.rotation)
+            except Exception:
+                pass
+        print('No TF base_link <- scan frame: assuming the lidar faces forward')
+        return 0.0
 
     def _odom_pose(self):
         """return the robot's current position and yaw angle from odometry"""
@@ -166,7 +201,7 @@ class RobotEnv:
         s = self.scan
         best = float('inf')
         for k, r in enumerate(s.ranges):
-            ang = wrap(s.angle_min + k * s.angle_increment)
+            ang = wrap(s.angle_min + k * s.angle_increment + self.scan_yaw)   # angle in base_link
             if abs(ang) <= math.radians(half_deg) and s.range_min < r < s.range_max:
                 best = min(best, r)
         return best
