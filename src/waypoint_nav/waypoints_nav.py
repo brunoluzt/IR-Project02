@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""
-Uses nav2_simple_commander. For every waypoint it logs
-quantitative metrics:
+"""Visit a list of waypoints with Nav2 NavigateToPose (Mini-Project 2, task 2a).
+
+Uses nav2_simple_commander (goToPose = NavigateToPose action). For every waypoint it logs
+quantitative metrics, so different planners/parameters can be compared in the report:
 
     <out>_metrics.csv     one row per waypoint: result, time, planned path length (ComputePathToPose),
                           travelled length (from /odom), final position error (from /amcl_pose), recoveries
@@ -9,8 +10,12 @@ quantitative metrics:
 
 Use --tag to label a run (e.g. navfn_dwb, smac_dwb, rrt_dwb), then compare rows in the CSV.
 
-Waypoints are (x [m], y [m], yaw [deg]) in the 'map' frame. Pass them with --waypoints
-(4 triples) or edit WAYPOINTS. To get coordinates:
+Waypoints are (x [m], y [m], yaw [deg]) in the 'map' frame. Three ways to give them:
+  * --from-rviz [N]  click N points in RViz ("Publish Point" tool, Fixed Frame = map) in
+                     visiting order; the yaw is computed automatically (see --yaw)
+  * --waypoints      N triples on the command line
+  * edit WAYPOINTS below
+To get coordinates by hand:
   * RViz "Publish Point" + `ros2 topic echo /clicked_point`, or
   * from a pixel (px, py) of the .pgm (resolution/origin in the .yaml, H = image height in px):
         x = origin_x + px * resolution
@@ -26,7 +31,7 @@ import os
 import time
 
 import rclpy
-from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
+from geometry_msgs.msg import PointStamped, PoseStamped, PoseWithCovarianceStamped
 from nav_msgs.msg import Odometry
 from nav2_simple_commander.robot_navigator import BasicNavigator, TaskResult
 from rclpy.qos import (DurabilityPolicy, QoSProfile, ReliabilityPolicy,
@@ -55,6 +60,7 @@ def make_pose(nav, x, y, yaw_deg):
     p.pose.orientation.z = math.sin(yaw / 2.0)
     p.pose.orientation.w = math.cos(yaw / 2.0)
     return p
+
 
 class Tracker:
     """Collects /odom (travelled distance) and /amcl_pose (estimated path) while a goal runs."""
@@ -157,6 +163,46 @@ def go_to(nav, tracker, i, x, y, yaw):
     return result, metrics
 
 
+def collect_clicked_points(nav, tracker, n, yaw_mode):
+    """Wait for n points from the RViz "Publish Point" tool (/clicked_point).
+
+    Publish Point only sets x, y, so the yaw is chosen here: 'travel' = direction of travel
+    (from the robot's pose to point 1, then from each point to the next), 'zero' = 0 deg.
+    """
+    pts = []
+
+    def cb(msg):
+        if msg.header.frame_id != 'map':
+            nav.get_logger().warn(f"Ignored point in frame '{msg.header.frame_id}': "
+                                  "set the RViz Fixed Frame to 'map'")
+            return
+        pts.append((msg.point.x, msg.point.y))
+        nav.get_logger().info(f'Point {len(pts)}/{n}: ({msg.point.x:.2f}, {msg.point.y:.2f})')
+
+    sub = nav.create_subscription(PointStamped, '/clicked_point', cb, 10)
+    nav.get_logger().info(f'Click {n} waypoints in RViz with "Publish Point", in visiting order...')
+    while len(pts) < n:
+        rclpy.spin_once(nav, timeout_sec=0.2)
+    nav.destroy_subscription(sub)
+
+    waypoints = []
+    for k, (x, y) in enumerate(pts):
+        yaw = 0.0
+        if yaw_mode == 'travel':
+            if k > 0:
+                px, py = pts[k - 1]
+            elif tracker.amcl is not None:
+                px, py = tracker.amcl.pose.position.x, tracker.amcl.pose.position.y
+            else:
+                px, py = x, y                               # no reference: keep yaw 0
+            if (px, py) != (x, y):
+                yaw = math.degrees(math.atan2(y - py, x - px))
+        waypoints.append((x, y, yaw))
+    flat = ' '.join(f'{x:.3f} {y:.3f} {yaw:.1f}' for x, y, yaw in waypoints)
+    nav.get_logger().info(f'To repeat this run without clicking: --waypoints {flat}')
+    return waypoints
+
+
 def append_csv(path, header, rows):
     new = not os.path.exists(path)
     with open(path, 'a', newline='') as f:
@@ -174,21 +220,27 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--waypoints', type=float, nargs='+', metavar='X_Y_YAW',
                     help='waypoints as consecutive triples: x1 y1 yaw1 x2 y2 yaw2 ...')
+    ap.add_argument('--from-rviz', type=int, nargs='?', const=4, default=None, metavar='N',
+                    help='read N waypoints (default 4) clicked in RViz with "Publish Point"')
+    ap.add_argument('--yaw', choices=['travel', 'zero'], default='travel',
+                    help='yaw for --from-rviz points: direction of travel (default) or 0')
     ap.add_argument('--initial-pose', type=float, nargs=3, metavar=('X', 'Y', 'YAW_DEG'),
                     help='set the AMCL initial pose before navigating')
     ap.add_argument('--tag', default='run', help='label of this run (planner/parameters) for the CSV')
     ap.add_argument('--out', default='nav', help='prefix of the output CSV files')
     a = ap.parse_args()
 
-    if a.waypoints:
+    if a.from_rviz:
+        waypoints = None                                    # collected after Nav2 is active
+    elif a.waypoints:
         if len(a.waypoints) % 3:
             raise SystemExit('--waypoints needs triples: x y yaw_deg')
         w = a.waypoints
         waypoints = [tuple(w[k:k + 3]) for k in range(0, len(w), 3)]
     else:
         waypoints = WAYPOINTS
-    if len(set(waypoints)) == 1 and waypoints[0] == (0.0, 0.0, 0.0):
-        raise SystemExit('Fill in the waypoints (--waypoints or WAYPOINTS) with real map-frame coordinates first.')
+    if waypoints is not None and len(set(waypoints)) == 1 and waypoints[0] == (0.0, 0.0, 0.0):
+        raise SystemExit('Give the waypoints with --from-rviz, --waypoints or WAYPOINTS first.')
 
     rclpy.init()
     nav = BasicNavigator()
@@ -197,6 +249,12 @@ def main():
             nav.setInitialPose(make_pose(nav, *a.initial_pose))
         nav.waitUntilNav2Active()
         tracker = Tracker(nav)
+
+        if waypoints is None:
+            for _ in range(10):                             # let /amcl_pose arrive
+                rclpy.spin_once(nav, timeout_sec=0.1)
+            waypoints = collect_clicked_points(nav, tracker, a.from_rviz, a.yaw)
+            input('Press Enter to start navigation (Ctrl+C to abort)... ')
 
         for i, (x, y, yaw) in enumerate(waypoints, start=1):
             result, m = go_to(nav, tracker, i, x, y, yaw)
